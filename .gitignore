@@ -1,0 +1,16 @@
+# Local dependencies and model provisioning
+/.venv/
+/models/
+/.cache/
+/samples/
+# Python and test caches
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+
+# Generated inference output and private input
+/runs/
+/transcripts/
+/private/
+*_dual_asr/
