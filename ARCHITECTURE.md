@@ -150,7 +150,7 @@ Both scores lie in [0, 1]. They are not CER or WER against a reference. Code-poi
 | One normalized text empty | `one_empty_review` | Prefer usable text, mark for review |
 | Both normalized texts empty | `both_empty_review` | Flag missing transcript |
 
-MVP caveat: the draft fallback currently checks raw whitespace emptiness rather than normalized emptiness; punctuation-only hypotheses can consequently be selected. Fix this and test the edge case. The MVP does not splice words from the two outputs or automatically adjudicate disagreements.
+BengaliAI Medium is the default draft model. Use `--prefer general` to select Whisper Small when both hypotheses are usable. The fallback checks normalized text, so punctuation-only hypotheses yield to usable text. The draft selects whole hypotheses and flags disagreements for review.
 
 ## 9. Data contracts and outputs
 

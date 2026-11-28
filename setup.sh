@@ -7,6 +7,63 @@ MODELS="$ROOT/models"
 PYTHON_BIN="${PYTHON_BIN:-python3}"
 SPECIALIST_REPO='bengaliAI/tugstugi_bengaliai-regional-asr_whisper-medium'
 
+if [[ ${1:-} == --benchmark-models && $# == 1 ]]; then
+    PY="$VENV/bin/python"
+    [[ -x "$VENV/bin/ct2-transformers-converter" ]] || {
+        echo 'Run bash setup.sh to install the base environment first.' >&2
+        exit 1
+    }
+    "$PY" - "$MODELS" <<'PY'
+import sys
+from pathlib import Path
+from huggingface_hub import snapshot_download
+
+root = Path(sys.argv[1])
+for repo, directory, files in (
+    ('deepdml/faster-whisper-large-v3-turbo-ct2', 'whisper-large-v3-turbo',
+     ['model.bin', 'config.json', 'tokenizer.json', 'preprocessor_config.json', 'vocabulary.json']),
+    ('Docglasses-AI/indic-conformer-600m-sherpa-onnx-int8', 'indicconformer-bn',
+     ['indicconformer-bn.int8.onnx', 'indicconformer-tokens.txt']),
+):
+    destination = root / directory
+    if not all((destination / file).is_file() for file in files):
+        snapshot_download(repo, local_dir=destination, allow_patterns=files)
+PY
+    "$PY" -m pip install sherpa-onnx
+    MOZILLA="$MODELS/mozilla-whisper-large-v3-bn"
+    if [[ ! -s "$MOZILLA/model.bin" || ! -s "$MOZILLA/tokenizer.json" ||
+          ! -s "$MOZILLA/config.json" || ! -s "$MOZILLA/preprocessor_config.json" ]]; then
+        "$PY" -m pip install accelerate
+        SOURCE="$("$PY" - <<'PY'
+from huggingface_hub import snapshot_download
+print(snapshot_download('mozilla-ai/whisper-large-v3-bn', allow_patterns=[
+    '*.safetensors', '*.safetensors.index.json', '*.json', 'merges.txt',
+]))
+PY
+)"
+        STAGING="$(mktemp -d "$MODELS/.mozilla-converting-XXXXXX")"
+        trap 'rm -rf -- "$STAGING"' EXIT
+        "$VENV/bin/ct2-transformers-converter" --model "$SOURCE" \
+            --output_dir "$STAGING/model" --copy_files preprocessor_config.json \
+            --quantization int8 --low_cpu_mem_usage
+        "$PY" - "$SOURCE" "$STAGING/model/tokenizer.json" <<'PY'
+import sys
+from transformers import AutoTokenizer
+tokenizer = AutoTokenizer.from_pretrained(sys.argv[1], use_fast=True, local_files_only=True)
+tokenizer.backend_tokenizer.save(sys.argv[2])
+PY
+        if [[ -e "$MOZILLA" ]]; then
+            mv -- "$MOZILLA" "$(mktemp -d "$MODELS/.incomplete-XXXXXX")/model"
+        fi
+        mv -- "$STAGING/model" "$MOZILLA"
+    fi
+    exit
+fi
+if (( $# )) && [[ $# != 1 || $1 != --base-only ]]; then
+    echo 'Usage: bash setup.sh [--base-only | --benchmark-models]' >&2
+    exit 2
+fi
+
 command -v "$PYTHON_BIN" >/dev/null || { echo 'Python 3.10+ is required.' >&2; exit 1; }
 "$PYTHON_BIN" -c 'import sys; assert sys.version_info >= (3,10), "Python 3.10+ is required"'
 if [[ ! -x "$VENV/bin/python" ]]; then
@@ -18,7 +75,8 @@ mkdir -p "$MODELS"
 echo 'Installing dependencies (CPU-only PyTorch)...'
 "$PY" -m pip install --upgrade pip
 "$PY" -m pip install 'torch>=2.6,<3' --index-url https://download.pytorch.org/whl/cpu
-"$PY" -m pip install 'faster-whisper>=1.2.0,<2' 'transformers>=4.48,<5' 'safetensors>=0.4' 
+# Released faster-whisper 1.2.x passes metadata_errors, removed in PyAV 19.
+"$PY" -m pip install 'faster-whisper>=1.2.0,<2' 'av>=11,<19' 'transformers>=4.48,<5' 'safetensors>=0.4'
 
 # PyAV, installed by faster-whisper, handles decoding without a system ffmpeg binary.
 # Download the already-converted multilingual Whisper Small model.
@@ -72,5 +130,9 @@ PY
 
 if [[ -f "$ROOT/inference.py" ]]; then
     "$PY" "$ROOT/inference.py" --self-test
+fi
+if [[ ${1:-} != --base-only ]]; then
+    bash "$ROOT/setup.sh" --benchmark-models
+    printf '\nBenchmark all five models:\n  %q %q /path/to/recording.mp3 /path/to/reference.txt\n' "$PY" "$ROOT/benchmark.py"
 fi
 printf '\nSetup complete. Run:\n  %q %q /path/to/recording.mp3\n' "$PY" "$ROOT/inference.py"

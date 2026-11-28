@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline-capable dual Bengali ASR, with shared VAD chunks and audit exports."""
+"""Offline Bengali ASR with local model selection and timestamped exports."""
 import argparse
 import csv
 import gc
@@ -11,6 +11,16 @@ from difflib import SequenceMatcher
 
 RATE = 16000
 ROOT = Path(__file__).resolve().parent
+DEFAULT_PREFERRED_MODEL = 'specialist'
+MODELS = {
+    'small': 'whisper-small',
+    'medium': 'bengali-medium-ct2',
+    'mozilla': 'mozilla-whisper-large-v3-bn',
+    'turbo': 'whisper-large-v3-turbo',
+    'indicconformer': 'indicconformer-bn',
+}
+INDIC_FILES = ('indicconformer-bn.int8.onnx', 'indicconformer-tokens.txt')
+WHISPER_FILES = ('model.bin', 'config.json', 'tokenizer.json')
 
 
 def normalize(text):
@@ -32,14 +42,15 @@ def distance(a, b):
     return row[-1]
 
 
-def compare(a, b, preferred='general'):
+def compare(a, b, preferred=DEFAULT_PREFERRED_MODEL):
     x, y = normalize(a['text']), normalize(b['text'])
     char_a, char_b = x.replace(' ', ''), y.replace(' ', '')
     disagreement = distance(char_a, char_b) / max(len(char_a), len(char_b), 1)
     word_disagreement = distance(x.split(), y.split()) / max(len(x.split()), len(y.split()), 1)
-    chosen = a['text'] if preferred == 'general' else b['text']
-    if not chosen.strip():
-        chosen = b['text'] if preferred == 'general' else a['text']
+    if preferred == 'general':
+        chosen = a['text'] if x else b['text'] if y else ''
+    else:
+        chosen = b['text'] if y else a['text'] if x else ''
     if not x and not y:
         status = 'both_empty_review'
     elif not x or not y:
@@ -74,6 +85,14 @@ def merge_chunks(chunks, max_seconds=25, max_gap_seconds=1.0):
     return [(a, min(a + limit, end)) for start, end in merged for a in range(start, end, limit)]
 
 
+def speech_chunks(audio, threshold):
+    from faster_whisper.vad import VadOptions, get_speech_timestamps
+
+    vad = VadOptions(threshold=threshold, min_speech_duration_ms=0,
+                     min_silence_duration_ms=650, speech_pad_ms=250, max_speech_duration_s=24)
+    return merge_chunks(get_speech_timestamps(audio, vad_options=vad, sampling_rate=RATE))
+
+
 def run_model(model_id, audio, chunks, args):
     from faster_whisper import WhisperModel
     model = WhisperModel(model_id, device=args.device, compute_type=args.compute_type,
@@ -95,6 +114,57 @@ def run_model(model_id, audio, chunks, args):
     return results
 
 
+def recognize_indic(model, audio, chunks, threads):
+    import sherpa_onnx
+
+    recognizer = sherpa_onnx.OfflineRecognizer.from_nemo_ctc(
+        model=str(model / INDIC_FILES[0]), tokens=str(model / INDIC_FILES[1]),
+        num_threads=threads, decoding_method='greedy_search',
+    )
+    results = []
+    for start, end in chunks:
+        stream = recognizer.create_stream()
+        stream.accept_waveform(RATE, audio[start:end])
+        recognizer.decode_stream(stream)
+        results.append({'text': stream.result.text})
+    return results
+
+
+def model_is_available(path, files):
+    return all((path / name).is_file() and (path / name).stat().st_size > 0
+               for name in files)
+
+
+def select_model(parser, requested):
+    available = {}
+    for name, directory in MODELS.items():
+        path = ROOT / 'models' / directory
+        files = INDIC_FILES if name == 'indicconformer' else WHISPER_FILES
+        if model_is_available(path, files):
+            available[name] = path
+    if requested:
+        if requested not in available:
+            parser.error(f'Missing or incomplete local model: {requested}. Run bash setup.sh.')
+        return requested, available[requested]
+    if not available:
+        parser.error('No complete local models found. Run bash setup.sh.')
+    print('Downloaded models:')
+    options = {str(number): name for number, name in enumerate(available, 1)}
+    for number, name in options.items():
+        print(f'  {number}. {name} ({available[name].name})')
+    while True:
+        try:
+            choice = input('Choose a model by number or name: ').strip().lower()
+        except EOFError:
+            parser.error('No model selected. Use --model for unattended runs or --dual for comparison.')
+        except KeyboardInterrupt:
+            parser.exit(130, '\nModel selection cancelled.\n')
+        name = options.get(choice, choice)
+        if name in available:
+            return name, available[name]
+        print('Choose one of the downloaded models listed above.')
+
+
 def srt_time(seconds):
     ms = round(seconds * 1000)
     h, ms = divmod(ms, 3600000)
@@ -107,7 +177,7 @@ def export(out, rows, meta):
     out.mkdir(parents=True, exist_ok=True)
     (out/'audit.json').write_text(json.dumps({'metadata': meta, 'segments': rows}, ensure_ascii=False, indent=2), encoding='utf-8')
     def draft_line(r):
-        return (r['draft'] or '[NO TRANSCRIPT]') + (' [REVIEW]' if r['status'] != 'agree_provisional' else '')
+        return (r['draft'] or '[NO TRANSCRIPT]') + (' [REVIEW]' if r['status'] not in ('agree_provisional', 'single_model') else '')
     (out/'draft.txt').write_text('\n'.join(draft_line(r) for r in rows), encoding='utf-8')
     (out/'draft.srt').write_text('\n'.join(f"{i}\n{srt_time(r['start'])} --> {srt_time(r['end'])}\n{draft_line(r)}\n" for i,r in enumerate(rows,1)), encoding='utf-8')
     fields = ['id','start','end','status','character_disagreement','word_disagreement','general','specialist','draft','corrected_text']
@@ -115,10 +185,11 @@ def export(out, rows, meta):
         writer = csv.DictWriter(f, fieldnames=fields)
         writer.writeheader()
         for r in rows:
-            if r['status'] == 'agree_provisional':
+            if r['status'] in ('agree_provisional', 'single_model'):
                 continue
             flat = {k: r[k] for k in fields if k in r}
-            flat.update(general=r['general']['text'], specialist=r['specialist']['text'], corrected_text='')
+            flat.update(general=r.get('general', {}).get('text', ''),
+                        specialist=r.get('specialist', {}).get('text', ''), corrected_text='')
             writer.writerow(flat)
 
 
@@ -128,7 +199,12 @@ def self_test():
     assert compare(obj('আমি বাড়ি যাব।'), obj('আমি বাড়ি যাব'))['status'] == 'agree_provisional'
     r = compare(obj('সে যাবে'), obj('সে আসবে'))
     assert r['status'] == 'disagree_review' and r['character_disagreement'] > 0 and r['edits']
+    assert r['draft'] == 'সে আসবে'
+    assert compare(obj('সে যাবে'), obj('সে আসবে'), 'general')['draft'] == 'সে যাবে'
     assert compare(obj(''), obj('আমি'))['draft'] == 'আমি'
+    assert compare(obj('।'), obj('আমি'))['draft'] == 'আমি'
+    assert compare(obj('আমি'), obj('।'), 'specialist')['draft'] == 'আমি'
+    assert compare(obj('।'), obj(','))['draft'] == ''
     assert compare(obj(''), obj(''))['status'] == 'both_empty_review'
     assert merge_chunks([{'start': 0, 'end': 26 * RATE}]) == [(0, 25 * RATE), (25 * RATE, 26 * RATE)]
     assert distance('abc', 'axc') == 1
@@ -144,10 +220,14 @@ def self_test():
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('audio', nargs='?')
-    p.add_argument('--specialist', type=Path, default=ROOT / 'models/bengali-medium-ct2', help='Local BengaliAI CTranslate2 model directory')
-    p.add_argument('--general', type=Path, default=ROOT / 'models/whisper-small', help='Local general CTranslate2 model directory')
+    mode = p.add_mutually_exclusive_group()
+    mode.add_argument('--model', choices=MODELS, help='Use one downloaded model without prompting')
+    mode.add_argument('--dual', action='store_true', help='Compare the general and specialist models')
+    p.add_argument('--specialist', type=Path, help='Local BengaliAI CTranslate2 model directory')
+    p.add_argument('--general', type=Path, help='Local general CTranslate2 model directory')
     p.add_argument('--output', type=Path)
-    p.add_argument('--prefer', choices=['general','specialist'], default='general')
+    p.add_argument('--prefer', choices=['general', 'specialist'],
+                   help='Preferred draft model when both hypotheses are usable (default: specialist)')
     p.add_argument('--device', choices=['cpu','cuda'], default='cpu')
     p.add_argument('--compute-type', default='int8')
     p.add_argument('--threads', type=int, default=4)
@@ -164,37 +244,68 @@ def main():
         p.error('invalid threshold, threads or beam')
     os.environ['HF_HUB_OFFLINE'] = '1'
     os.environ['TRANSFORMERS_OFFLINE'] = '1'
-    for key in ('general', 'specialist'):
-        path = getattr(args, key).expanduser().resolve()
-        if not all((path / name).is_file() for name in ('model.bin', 'config.json', 'tokenizer.json')):
-            p.error(f'Missing or incomplete local model: {path}. Run bash setup.sh first.')
-        setattr(args, key, str(path))
-    from faster_whisper.audio import decode_audio
-    from faster_whisper.vad import VadOptions, get_speech_timestamps
     source = Path(args.audio).expanduser()
     if not source.is_file():
         p.error(f'Input file not found: {source}')
+    dual = args.dual or any((args.general, args.specialist, args.prefer))
+    if dual and args.model:
+        p.error('--model cannot be combined with --general, --specialist or --prefer')
+    if dual:
+        for key, name in (('general', 'small'), ('specialist', 'medium')):
+            path = getattr(args, key) or ROOT / 'models' / MODELS[name]
+            path = path.expanduser().resolve()
+            if not model_is_available(path, WHISPER_FILES):
+                p.error(f'Missing or incomplete local model: {path}. Run bash setup.sh first.')
+            setattr(args, key, str(path))
+        args.prefer = args.prefer or DEFAULT_PREFERRED_MODEL
+    else:
+        model_name, model_path = select_model(p, args.model)
+        if model_name == 'indicconformer' and args.device != 'cpu':
+            p.error('The installed IndicConformer model runs on CPU. Use --device cpu.')
+    from faster_whisper.audio import decode_audio
+
     audio = decode_audio(str(source), sampling_rate=RATE)
     if not len(audio):
         p.error('empty audio')
-    vad = VadOptions(threshold=args.vad_threshold, min_speech_duration_ms=0,
-                     min_silence_duration_ms=650, speech_pad_ms=250, max_speech_duration_s=24)
-    chunks = merge_chunks(get_speech_timestamps(audio, vad_options=vad, sampling_rate=RATE))
+    chunks = speech_chunks(audio, args.vad_threshold)
     if not chunks:
         p.error('VAD found no speech; try lowering --vad-threshold and inspect the audio')
-    print(f'{len(chunks)} shared speech chunks; processing models sequentially.', flush=True)
-    a = run_model(args.general, audio, chunks, args)
-    b = run_model(args.specialist, audio, chunks, args)
-    rows = [dict(compare(x,y,args.prefer), id=i, start=round(s/RATE,3), end=round(e/RATE,3))
-            for i,((s,e),x,y) in enumerate(zip(chunks,a,b),1)]
-    meta = {'source':str(source),'duration_seconds':len(audio)/RATE,'general_model':args.general,
-            'specialist_model':args.specialist,'preferred_draft_model':args.prefer,
-            'compute_type':args.compute_type,'beam_size':args.beam,'vad_threshold':args.vad_threshold,
-            'speech_chunk_count':len(chunks),'timestamps':'shared chunk boundaries, not word-level',
-            'note':'Disagreement is not measured error rate; agreement is not verified accuracy.'}
-    out = args.output or source.with_name(source.stem+'_dual_asr')
+    meta = {'source': str(source), 'duration_seconds': len(audio) / RATE,
+            'vad_threshold': args.vad_threshold, 'speech_chunk_count': len(chunks),
+            'timestamps': 'shared chunk boundaries, not word-level'}
+    if dual:
+        print(f'{len(chunks)} shared speech chunks; processing models sequentially.', flush=True)
+        general = run_model(args.general, audio, chunks, args)
+        specialist = run_model(args.specialist, audio, chunks, args)
+        rows = [compare(a, b, args.prefer) for a, b in zip(general, specialist)]
+        meta.update(general_model=args.general, specialist_model=args.specialist,
+                    preferred_draft_model=args.prefer, compute_type=args.compute_type,
+                    beam_size=args.beam,
+                    note='Disagreement is not measured error rate; agreement is not verified accuracy.')
+        suffix = '_dual_asr'
+    else:
+        print(f'{len(chunks)} speech chunks; running {model_name}.', flush=True)
+        if model_name == 'indicconformer':
+            try:
+                hypotheses = recognize_indic(model_path, audio, chunks, args.threads)
+            except ModuleNotFoundError as error:
+                if error.name != 'sherpa_onnx':
+                    raise
+                p.error('IndicConformer requires sherpa-onnx. Run bash setup.sh --benchmark-models.')
+        else:
+            hypotheses = run_model(str(model_path), audio, chunks, args)
+            meta.update(compute_type=args.compute_type, beam_size=args.beam)
+        rows = [dict(hypothesis=h, draft=h['text'],
+                     status='single_model' if normalize(h['text']) else 'empty_review')
+                for h in hypotheses]
+        meta.update(model=model_name, model_directory=str(model_path))
+        suffix = f'_{model_name}_asr'
+    for index, (row, (start, end)) in enumerate(zip(rows, chunks), 1):
+        row.update(id=index, start=round(start / RATE, 3), end=round(end / RATE, 3))
+    out = args.output or source.with_name(source.stem + suffix)
     export(out, rows, meta)
-    print(f'Wrote {out}; {sum(r["status"] != "agree_provisional" for r in rows)} of {len(rows)} chunks flagged for review.')
+    flagged = sum(row['status'].endswith('_review') for row in rows)
+    print(f'Wrote {out}; {flagged} of {len(rows)} chunks flagged for review.')
 
 
 if __name__ == '__main__':
